@@ -2,7 +2,9 @@ package br.edu.unipam.tcc.service.impl;
 
 import br.edu.unipam.tcc.dto.AdaptiveReviewOutcomeDto;
 import br.edu.unipam.tcc.dto.AnswerEvaluationDto;
+import br.edu.unipam.tcc.dto.DailyReviewPlanDto;
 import br.edu.unipam.tcc.dto.IntentResultDto;
+import br.edu.unipam.tcc.dto.TutorContextDto;
 import br.edu.unipam.tcc.dto.UazapiWebhookDto;
 import br.edu.unipam.tcc.entity.Course;
 import br.edu.unipam.tcc.entity.Flashcard;
@@ -11,7 +13,6 @@ import br.edu.unipam.tcc.entity.Student;
 import br.edu.unipam.tcc.entity.StudentCourse;
 import br.edu.unipam.tcc.entity.Subject;
 import br.edu.unipam.tcc.entity.enums.ChatState;
-import br.edu.unipam.tcc.entity.enums.ScheduleStatus;
 import br.edu.unipam.tcc.flow.StudentPerformanceFlowHandler;
 import br.edu.unipam.tcc.flow.StudentSettingsFlowHandler;
 import br.edu.unipam.tcc.messaging.OutgoingMessagePublisher;
@@ -23,19 +24,20 @@ import br.edu.unipam.tcc.repository.StudentCourseRepository;
 import br.edu.unipam.tcc.repository.StudentRepository;
 import br.edu.unipam.tcc.repository.SubjectRepository;
 import br.edu.unipam.tcc.service.AdaptiveReviewService;
+import br.edu.unipam.tcc.service.AiTutorService;
 import br.edu.unipam.tcc.service.AnswerEvaluationService;
 import br.edu.unipam.tcc.service.ChatFlowOrchestrator;
+import br.edu.unipam.tcc.service.DailyReviewQueueService;
 import br.edu.unipam.tcc.service.IntentRouterService;
 import br.edu.unipam.tcc.service.StudentOnboardingService;
-import br.edu.unipam.tcc.service.SubjectRagService;
 import br.edu.unipam.tcc.session.ChatSessionState;
 import br.edu.unipam.tcc.session.ChatSessionStore;
+import br.edu.unipam.tcc.util.OptionShuffler;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.time.Clock;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -44,6 +46,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static br.edu.unipam.tcc.util.ChatInputUtils.MAX_ACADEMIC_PERIOD;
+import static br.edu.unipam.tcc.util.ChatInputUtils.choiceLetter;
 import static br.edu.unipam.tcc.util.ChatInputUtils.numberedList;
 import static br.edu.unipam.tcc.util.ChatInputUtils.parsePositiveInt;
 import static br.edu.unipam.tcc.util.ChatInputUtils.parseSelection;
@@ -84,6 +87,9 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
             "/desempenho", "/stats"
     );
 
+    /** Separa o retorno da resposta da próxima questão na mesma mensagem. */
+    private static final String SEPARATOR = "━━━━━━━━━━";
+
     private final ChatSessionStore chatSessionStore;
     private final StudentRepository studentRepository;
     private final StudentCourseRepository studentCourseRepository;
@@ -92,7 +98,8 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
     private final FlashcardRepository flashcardRepository;
     private final RepetitionScheduleRepository repetitionScheduleRepository;
     private final AdaptiveReviewService adaptiveReviewService;
-    private final SubjectRagService subjectRagService;
+    private final DailyReviewQueueService dailyReviewQueueService;
+    private final AiTutorService aiTutorService;
     private final IntentRouterService intentRouterService;
     private final AnswerEvaluationService answerEvaluationService;
     private final StudentOnboardingService studentOnboardingService;
@@ -101,6 +108,7 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
     private final StudentPerformanceFlowHandler studentPerformanceFlowHandler;
     private final Clock clock;
     private final OutgoingMessagePublisher outgoingMessagePublisher;
+    private final OptionShuffler optionShuffler;
 
     @Override
     public void processIncomingMessage(UazapiWebhookDto webhookDto) {
@@ -157,9 +165,9 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
             case AWAITING_ACADEMIC_PERIOD -> handleAcademicPeriodInput(session, rawText);
             case MAIN_MENU -> handleMainMenuState(session, rawText);
             case REVIEW_MODE -> handleReviewModeState(session, rawText);
-            case RAG_DOUBT_MODE -> handleRagDoubtModeState(session, rawText);
+            case DOUBT_MODE -> answerDoubt(session, rawText);
             case SETTINGS_MENU, SETTINGS_AWAITING_NAME, SETTINGS_AWAITING_TIME,
-                 SETTINGS_AWAITING_COURSE, SETTINGS_AWAITING_PERIOD ->
+                 SETTINGS_AWAITING_COURSE, SETTINGS_AWAITING_PERIOD, SETTINGS_AWAITING_DAILY_LIMIT ->
                     studentSettingsFlowHandler.handle(session, rawText);
         }
     }
@@ -317,20 +325,21 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
         session.clearOnboardingDraft();
         transitionTo(session, ChatState.MAIN_MENU);
 
-        long pending = countPendingReviews(student.getId());
+        DailyReviewPlanDto plan = dailyReviewQueueService.summarizeToday(student);
 
         send(session, String.format("""
                 🎉 *Cadastro concluído, %s!*
 
-                Preparei *%d* questão(ões) para sua primeira rodada de revisões.
+                📚 Seu banco tem *%d* questão(ões). Vou te enviar até *%d* por dia, e as de hoje já estão prontas.
 
-                ⏰ Seu lembrete diário chega às *%s*. Para mudar o horário ou como eu chamo você, envie *configurações*.
+                ⏰ Seu lembrete diário chega às *%s*. Para mudar o horário, como eu chamo você ou quantas questões recebe por dia, envie *configurações*.
 
                 %s
 
-                💬 _Você também pode escrever livremente: pergunte qualquer dúvida de conteúdo que eu consulto o acervo da sua disciplina._""",
+                💬 _Você também pode escrever livremente: mande qualquer dúvida de conteúdo que eu te explico._""",
                 student.displayName(),
-                pending,
+                plan.dueTotal(),
+                plan.dailyLimit(),
                 student.getPreferredStudyTime().format(DateTimeFormatter.ofPattern("HH:mm")),
                 menuBody()));
     }
@@ -375,7 +384,7 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
             case EXIT -> handleExitCommand(session);
             case ASK_DOUBT -> {
                 // Responde a dúvida imediatamente e mantém o aluno no modo de perguntas.
-                transitionTo(session, ChatState.RAG_DOUBT_MODE);
+                transitionTo(session, ChatState.DOUBT_MODE);
                 answerDoubt(session, rawText);
             }
         }
@@ -383,7 +392,7 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
 
     /**
      * Associa a disciplina citada em texto livre ("dúvida em cardiologia") ao escopo da sessão,
-     * restringindo a busca vetorial a essa disciplina.
+     * para que o tutor a use como disciplina em foco.
      */
     private void applySubjectHint(ChatSessionState session, String subjectHint) {
         if (subjectHint == null || subjectHint.isBlank() || session.getSelectedCourseId() == null) {
@@ -402,11 +411,11 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
     }
 
     private void enterDoubtMode(ChatSessionState session) {
-        transitionTo(session, ChatState.RAG_DOUBT_MODE);
+        transitionTo(session, ChatState.DOUBT_MODE);
         send(session, """
                 💡 *Modo Dúvidas ativado*
 
-                Envie sua pergunta sobre qualquer conteúdo do acervo que eu consulto o material da sua disciplina.
+                Mande sua dúvida de qualquer conteúdo do seu curso. Eu lembro do que conversamos nos últimos 30 minutos, então pode pedir para eu aprofundar ou dar exemplos.
 
                 _Digite *menu* a qualquer momento para voltar._""");
     }
@@ -417,7 +426,14 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
 
     private void startReviewMode(ChatSessionState session) {
         Student student = loadStudent(session);
-        List<RepetitionSchedule> pending = findPendingReviews(student.getId());
+        DailyReviewPlanDto plan = dailyReviewQueueService.planToday(student);
+        List<RepetitionSchedule> pending = plan.queue();
+
+        if (plan.goalReached()) {
+            transitionTo(session, ChatState.MAIN_MENU);
+            send(session, dailyGoalReachedMessage(plan));
+            return;
+        }
 
         if (pending.isEmpty()) {
             transitionTo(session, ChatState.MAIN_MENU);
@@ -428,11 +444,59 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
             return;
         }
 
-        Flashcard first = pending.get(0).getFlashcard();
-        session.setCurrentFlashcardId(first.getId());
+        String question = presentQuestion(session, pending.get(0), pending);
         transitionTo(session, ChatState.REVIEW_MODE);
 
-        send(session, formatFlashcard(first));
+        send(session, question);
+    }
+
+    /**
+     * Sorteia a ordem das alternativas para esta apresentação (a correta nunca na mesma posição da
+     * última vez, D11), guarda a ordem na sessão e a posição correta no agendamento. A posição é
+     * gravada já na apresentação: se o aluno sair sem responder, a próxima vez ainda muda de letra.
+     * Quem chama salva a sessão.
+     */
+    private String presentQuestion(ChatSessionState session, RepetitionSchedule schedule,
+                                   List<RepetitionSchedule> todayQueue) {
+        Flashcard card = schedule.getFlashcard();
+        Short last = schedule.getLastCorrectPosition();
+        OptionShuffler.ShuffledOptions view = optionShuffler.shuffle(
+                OptionShuffler.parseOptions(card.getOptionsJson()), card.getAnswer(),
+                last == null ? null : last.intValue());
+
+        session.setCurrentFlashcardId(card.getId());
+        if (hasChoices(view)) {
+            session.setCurrentOptionOrder(view.order());
+            repetitionScheduleRepository.updateLastCorrectPosition(schedule.getId(), (short) view.correctPosition());
+        } else {
+            session.setCurrentOptionOrder(null);
+        }
+
+        return formatQuestion(card, view, todayQueue);
+    }
+
+    /** A questão como o aluno a está vendo: a ordem da sessão, ou a original se ela não existir. */
+    private OptionShuffler.ShuffledOptions displayedView(ChatSessionState session, Flashcard card) {
+        return optionShuffler.apply(OptionShuffler.parseOptions(card.getOptionsJson()), card.getAnswer(),
+                session.getCurrentOptionOrder());
+    }
+
+    /**
+     * Cópia não persistida do flashcard com o gabarito e as alternativas na ordem exibida. É o que a
+     * correção e o tutor recebem; o motor MMEEBB continua recebendo o flashcard original.
+     */
+    private Flashcard displayedCard(Flashcard card, OptionShuffler.ShuffledOptions view) {
+        if (!hasChoices(view)) {
+            return card;
+        }
+        return card.toBuilder()
+                .answer(view.correctLetter())
+                .optionsJson(view.optionsJson())
+                .build();
+    }
+
+    private boolean hasChoices(OptionShuffler.ShuffledOptions view) {
+        return view.correctPosition() >= 0;
     }
 
     private void handleReviewModeState(ChatSessionState session, String studentAnswer) {
@@ -452,10 +516,11 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
         }
 
         Flashcard card = current.get();
-        AnswerEvaluationDto evaluation = answerEvaluationService.evaluate(studentAnswer, card);
+        OptionShuffler.ShuffledOptions view = displayedView(session, card);
+        AnswerEvaluationDto evaluation = answerEvaluationService.evaluate(studentAnswer, displayedCard(card, view));
 
         if (evaluation.isDoubt()) {
-            handleReviewDoubt(session, card, studentAnswer);
+            handleReviewDoubt(session, card, view, studentAnswer);
             return;
         }
 
@@ -465,16 +530,23 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
 
         StringBuilder feedback = new StringBuilder();
         if (evaluation.correct()) {
-            feedback.append("✅ *Resposta correta!*\n")
-                    .append("Próximo reforço em *").append(updated.getIntervalDays())
-                    .append(" dia(s)* — IRA 2^").append(updated.getNIndex()).append(".\n\n");
+            feedback.append("✅ *Correto!*");
+            if (hasChoices(view)) {
+                feedback.append(" Alternativa *").append(view.correctLetter()).append("*");
+            }
+            feedback.append("\n📅 Próximo reforço em *").append(days(updated.getIntervalDays()))
+                    .append("* (2^").append(updated.getNIndex()).append(")\n\n");
         } else {
-            feedback.append("❌ *Resposta incorreta.*\n")
-                    .append("Gabarito: *").append(card.getAnswer()).append("*\n")
+            feedback.append("❌ *Não foi dessa vez.*");
+            chosenLetter(studentAnswer, view)
+                    .ifPresent(letter -> feedback.append(" Você marcou *").append(letter).append("*."));
+            feedback.append("\n✔️ Correta: ").append(correctAnswerLine(card, view)).append("\n")
                     .append(outcome.lapseSoftened()
-                            ? "Intervalo recuado para *" + updated.getIntervalDays()
-                              + " dia(s)* (N=" + updated.getNIndex() + ").\n\n"
-                            : "Intervalo reiniciado para *1 dia* (N=0) para consolidação.\n\n");
+                            ? "📅 Ciclo recuado, sem voltar ao zero: próximo reforço em *"
+                              + days(updated.getIntervalDays()) + "* (2^" + updated.getNIndex() + ")."
+                            : "📅 Ciclo reiniciado: próximo reforço em *" + days(updated.getIntervalDays())
+                              + "* (2^" + updated.getNIndex() + "), para consolidar.")
+                    .append("\n\n");
         }
 
         feedback.append(adaptiveNote(outcome, card));
@@ -484,54 +556,89 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
         }
 
         if (card.getExplanation() != null && !card.getExplanation().isBlank()) {
-            feedback.append("💡 *Explicação:* ").append(card.getExplanation()).append("\n\n");
+            feedback.append("💡 *Por quê:* ").append(card.getExplanation()).append("\n\n");
         }
 
-        List<RepetitionSchedule> remaining = findPendingReviews(student.getId()).stream()
+        DailyReviewPlanDto plan = dailyReviewQueueService.planToday(student);
+        List<RepetitionSchedule> remaining = plan.queue().stream()
                 .filter(s -> !s.getFlashcard().getId().equals(card.getId()))
                 .toList();
 
         if (remaining.isEmpty()) {
             session.clearReviewContext();
             transitionTo(session, ChatState.MAIN_MENU);
-            feedback.append("🎉 *Todas as revisões de hoje foram concluídas!*\n\nDigite *menu* para voltar.");
+            feedback.append(plan.beyondLimit() > 0
+                    ? dailyGoalReachedMessage(plan)
+                    : "🎉 *Todas as revisões de hoje foram concluídas!*\n\nDigite *menu* para voltar.");
         } else {
-            Flashcard next = remaining.get(0).getFlashcard();
-            session.setCurrentFlashcardId(next.getId());
+            String next = presentQuestion(session, remaining.get(0), remaining);
             chatSessionStore.save(session);
-            feedback.append("------------------------------------\n\n").append(formatFlashcard(next));
+            feedback.append(SEPARATOR).append("\n\n").append(next);
         }
 
         send(session, feedback.toString());
     }
 
     /**
-     * O estudante pediu ajuda sobre a questão ativa em vez de tentar respondê-la. Consulta o RAG
-     * com o contexto da pergunta, escopado pela disciplina do próprio flashcard (conhecida com
-     * certeza, ao contrário do modo de dúvidas livre do menu principal), e reenvia a mesma questão
-     * sem tocar no agendamento MMEEBB.
+     * A letra só aparece no "Você marcou" quando a correção a leu da resposta e ela existe entre as
+     * alternativas exibidas; texto livre não ganha uma letra inventada.
      */
-    private void handleReviewDoubt(ChatSessionState session, Flashcard card, String doubtText) {
+    private Optional<String> chosenLetter(String studentAnswer, OptionShuffler.ShuffledOptions view) {
+        if (!hasChoices(view)) {
+            return Optional.empty();
+        }
+        return choiceLetter(studentAnswer)
+                .filter(letter -> letter.charAt(0) - 'A' < view.options().size());
+    }
+
+    private String correctAnswerLine(Flashcard card, OptionShuffler.ShuffledOptions view) {
+        if (!hasChoices(view)) {
+            return "*" + card.getAnswer() + "*";
+        }
+        String option = view.correctOption();
+        int labelEnd = option.indexOf(')') + 1;
+        return "*" + option.substring(0, labelEnd) + "* " + option.substring(labelEnd).trim();
+    }
+
+    private static String days(int intervalDays) {
+        return intervalDays == 1 ? "1 dia" : intervalDays + " dias";
+    }
+
+    /**
+     * O estudante pediu ajuda sobre a questão ativa em vez de tentar respondê-la. O tutor recebe a
+     * questão completa, inclusive o gabarito, com a regra de não entregá-lo (spec-09, RN-04), e a
+     * mesma questão é reenviada sem tocar no agendamento MMEEBB.
+     */
+    private void handleReviewDoubt(ChatSessionState session, Flashcard card, OptionShuffler.ShuffledOptions view,
+                                   String doubtText) {
         log.info("[Orchestrator] Dúvida em revisão de [{}] sobre o flashcard {}: \"{}\"",
                 session.getPhoneNumber(), card.getId(), doubtText);
 
+        // O tutor vê a questão como o aluno: alternativas e gabarito na ordem exibida, para que
+        // "por que não é a C?" fale da mesma alternativa C que está na tela dele.
+        Flashcard displayed = displayedCard(card, view);
         Long subjectId = flashcardRepository.findSubjectIdById(card.getId()).orElse(null);
-        String contextualQuestion = String.format(
-                "Contexto da questão em revisão: %s%nDúvida do estudante sobre essa questão: %s",
-                card.getQuestion(), doubtText);
+        TutorContextDto.ReviewQuestion reviewQuestion = new TutorContextDto.ReviewQuestion(
+                card.getTopic(), card.getQuestion(), displayed.getOptionsJson(), displayed.getAnswer(),
+                card.getExplanation());
 
-        String ragAnswer = subjectRagService.answerDoubt(contextualQuestion, subjectId);
+        String explanation = aiTutorService.answer(
+                buildTutorContext(session, findSubjectName(subjectId).orElse(null), reviewQuestion), doubtText);
+
+        // Reenvia na mesma ordem (sem sortear de novo): o aluno pode estar comparando com a mensagem anterior.
+        // A dúvida não gera tentativa, então o contador do dia continua o mesmo.
+        List<RepetitionSchedule> todayQueue = dailyReviewQueueService.planToday(loadStudent(session)).queue();
 
         send(session, String.format("""
                 🧠 *Tirando sua dúvida sobre esta questão*
 
                 %s
 
-                ------------------------------------
+                %s
 
                 Quando estiver pronto, responda a questão abaixo novamente:
 
-                %s""", ragAnswer, formatFlashcard(card)));
+                %s""", explanation, SEPARATOR, formatQuestion(card, view, todayQueue)));
     }
 
     /**
@@ -565,38 +672,33 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
     }
 
     /**
-     * As revisões vencidas passam pela camada adaptativa antes de chegar ao aluno: os tópicos mais
-     * frágeis vêm primeiro, porque a sessão costuma ser interrompida antes do fim.
+     * A cota acabou com questões ainda vencidas. O texto não promete "o resto amanhã": amanhã chegam
+     * só as do limite, então o excedente é distribuído pelos próximos dias.
      */
-    private List<RepetitionSchedule> findPendingReviews(java.util.UUID studentId) {
-        List<RepetitionSchedule> pending = repetitionScheduleRepository.findPendingReviewsByStudent(
-                studentId, LocalDate.now(clock), ScheduleStatus.PENDING);
-        return adaptiveReviewService.prioritize(studentId, pending);
-    }
+    private String dailyGoalReachedMessage(DailyReviewPlanDto plan) {
+        return String.format("""
+                🎯 *Meta de hoje concluída!* Você respondeu *%d* questão(ões) hoje.
 
-    private long countPendingReviews(java.util.UUID studentId) {
-        return repetitionScheduleRepository
-                .countByStudentIdAndNextReviewDateLessThanEqualAndIsActiveTrue(studentId, LocalDate.now(clock));
+                Ainda há *%d* na fila: elas chegam nos próximos dias, até *%d* por dia.
+
+                Digite *menu* para voltar.""",
+                plan.answeredToday(), plan.beyondLimit(), plan.dailyLimit());
     }
 
     // =========================================================================
-    // Modo dúvidas (RAG)
+    // Modo dúvidas (tutor de IA)
     // =========================================================================
-
-    private void handleRagDoubtModeState(ChatSessionState session, String questionText) {
-        answerDoubt(session, questionText);
-    }
 
     private void answerDoubt(ChatSessionState session, String questionText) {
-        log.info("[Orchestrator] Dúvida RAG de [{}] (disciplina {}): \"{}\"",
+        log.info("[Orchestrator] Dúvida de [{}] para o tutor (disciplina {}): \"{}\"",
                 session.getPhoneNumber(), session.getSelectedSubjectId(), questionText);
 
-        String answer = subjectRagService.answerDoubt(questionText, session.getSelectedSubjectId());
+        Optional<String> subjectName = findSubjectName(session.getSelectedSubjectId());
+        String answer = aiTutorService.answer(buildTutorContext(session, subjectName.orElse(null), null), questionText);
 
-        String header = Optional.ofNullable(session.getSelectedSubjectId())
-                .flatMap(subjectRepository::findById)
-                .map(subject -> "📖 *" + subject.getName() + "*")
-                .orElse("🌐 *Acervo geral*");
+        String header = subjectName
+                .map(name -> "📖 *" + name + "*")
+                .orElse("🌐 *Tema livre*");
 
         send(session, String.format("""
                 🤖 *Tutor Virtual UNIPAM* (%s)
@@ -607,6 +709,39 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
                 _Envie outra dúvida ou digite *menu* para voltar._""", header, answer));
     }
 
+    private Optional<String> findSubjectName(Long subjectId) {
+        return Optional.ofNullable(subjectId)
+                .flatMap(subjectRepository::findById)
+                .map(Subject::getName);
+    }
+
+    /**
+     * Resolve o perfil acadêmico que orienta o tutor. Nada aqui interrompe a dúvida: o que não for
+     * encontrado simplesmente fica fora do prompt (spec-09, RN-02).
+     */
+    private TutorContextDto buildTutorContext(ChatSessionState session, String subjectName,
+                                              TutorContextDto.ReviewQuestion reviewQuestion) {
+        java.util.UUID studentId = session.getStudentId();
+        Long courseId = session.getSelectedCourseId();
+
+        String studentName = Optional.ofNullable(studentId)
+                .flatMap(studentRepository::findById)
+                .map(Student::displayName)
+                .orElse(null);
+        String courseName = Optional.ofNullable(courseId)
+                .flatMap(courseRepository::findById)
+                .map(Course::getName)
+                .orElse(null);
+        Integer academicPeriod = studentId == null || courseId == null
+                ? null
+                : studentCourseRepository.findByStudentIdAndCourseId(studentId, courseId)
+                        .map(StudentCourse::getAcademicPeriod)
+                        .orElse(null);
+
+        return new TutorContextDto(session.getPhoneNumber(), studentName, courseName, academicPeriod,
+                subjectName, reviewQuestion);
+    }
+
     // =========================================================================
     // Comandos globais
     // =========================================================================
@@ -614,6 +749,7 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
     private void handleExitCommand(ChatSessionState session) {
         log.info("[Orchestrator] Comando de saída recebido de [{}]", session.getPhoneNumber());
         session.clearReviewContext();
+        aiTutorService.clearConversation(session.getPhoneNumber());
         transitionTo(session, ChatState.MAIN_MENU);
 
         send(session, """
@@ -656,23 +792,46 @@ public class ChatFlowOrchestratorImpl implements ChatFlowOrchestrator {
 
                 *1* - 📚 Revisar (método MMEEBB)
                 *2* - 💡 Tirar uma dúvida
-                *3* - ⚙️ Configurações _(nome, horário do lembrete, curso)_
+                *3* - ⚙️ Configurações _(nome, horário do lembrete, curso, questões por dia)_
                 *4* - 📊 Meu desempenho _(onde você mais erra e como ajusto suas revisões)_
 
                 _Digite o número, escreva o que precisa ou envie *sair* para encerrar._""";
     }
 
-    private String formatFlashcard(Flashcard card) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("📚 *Revisão MMEEBB*\n");
-        sb.append("🏷️ *Tópico:* ").append(card.getTopic()).append("\n\n");
-        sb.append("❓ *Pergunta:* ").append(card.getQuestion()).append("\n\n");
+    /**
+     * Formato da questão no WhatsApp (D12): contador do dia, tópico, enunciado e uma alternativa por
+     * linha com a letra em negrito. O itálico do rodapé fecha em cada linha porque o WhatsApp não
+     * aplica um {@code _..._} que atravessa a quebra de linha.
+     *
+     * <p>O contador sai da própria fila que o aluno vai receber (já cortada no limite diário), então
+     * "faltam N hoje (X revisões + Y novas)" sempre bate com as questões que de fato chegam.
+     */
+    private String formatQuestion(Flashcard card, OptionShuffler.ShuffledOptions view,
+                                  List<RepetitionSchedule> todayQueue) {
+        long reviews = todayQueue.stream().filter(schedule -> schedule.getLastReviewedAt() != null).count();
+        String breakdown = DailyReviewPlanDto.breakdown(reviews, todayQueue.size() - reviews);
 
-        if (card.getOptionsJson() != null && !card.getOptionsJson().isBlank()) {
-            sb.append("Opções:\n").append(card.getOptionsJson()).append("\n\n");
+        StringBuilder sb = new StringBuilder();
+        sb.append("📚 *Revisão MMEEBB* · faltam *").append(Math.max(1, todayQueue.size())).append("* hoje");
+        if (!todayQueue.isEmpty()) {
+            sb.append(" (").append(breakdown).append(")");
+        }
+        sb.append("\n");
+        sb.append("🏷️ _").append(card.getTopic()).append("_\n\n");
+        sb.append("❓ ").append(card.getQuestion()).append("\n\n");
+
+        if (!view.options().isEmpty()) {
+            for (String option : view.options()) {
+                int labelEnd = option.indexOf(')') + 1;
+                sb.append("*").append(option, 0, labelEnd).append("* ")
+                        .append(option.substring(labelEnd).trim()).append("\n");
+            }
+            sb.append("\n✍️ _Responda com a letra (ex.: *B*)._\n");
+        } else {
+            sb.append("✍️ _Responda com suas palavras._\n");
         }
 
-        sb.append("_Envie sua resposta ou digite *menu* para pausar._");
+        sb.append("_Dúvida? Pergunte — não conta como erro._");
         return sb.toString();
     }
 

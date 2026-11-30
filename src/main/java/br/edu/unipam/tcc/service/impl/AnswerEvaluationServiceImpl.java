@@ -5,6 +5,8 @@ import br.edu.unipam.tcc.entity.Flashcard;
 import br.edu.unipam.tcc.entity.enums.QuestionType;
 import br.edu.unipam.tcc.observability.MmeebbMetrics;
 import br.edu.unipam.tcc.service.AnswerEvaluationService;
+import br.edu.unipam.tcc.util.ChatInputUtils;
+import br.edu.unipam.tcc.util.OptionShuffler;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.data.message.AiMessage;
@@ -15,9 +17,7 @@ import dev.langchain4j.model.output.Response;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
-import java.text.Normalizer;
 import java.util.List;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -35,7 +35,8 @@ public class AnswerEvaluationServiceImpl implements AnswerEvaluationService {
             Primeiro decida se a mensagem do estudante é:
             (a) uma TENTATIVA DE RESPOSTA à pergunta, mesmo que incompleta, vaga ou com outras palavras; ou
             (b) um PEDIDO DE AJUDA/DÚVIDA sobre a questão (ex.: "não entendi", "pode explicar?", "por que não
-            é a B?", "não sei", "me dá uma dica").
+            é a B?", "não sei", "me dá uma dica"), incluindo perguntas sobre conceitos citados no enunciado
+            ou nas alternativas (ex.: "o que é espirometria?", "o que significa VEF1?").
 
             Se for pedido de ajuda/dúvida, responda exatamente:
             {"correct": false, "feedback": null, "isDoubt": true}
@@ -49,8 +50,10 @@ public class AnswerEvaluationServiceImpl implements AnswerEvaluationService {
             Responda SOMENTE com um objeto JSON válido, sem markdown, em um dos dois formatos acima. O
             feedback deve ser direto e pedagógico, em português do Brasil, dirigido ao estudante.""";
 
-    private static final Pattern CHOICE_LETTER =
-            Pattern.compile("^(?:letra|opcao|alternativa)?\\s*([a-z])(?:\\s|$)");
+    /** Letra solta, com prefixo ("letra B", "alternativa b") ou alternativa colada ("B) ..."). */
+    private static final Pattern LETTER_ANSWER = Pattern.compile(
+            "^\\s*(?:(?:letra|op[cç][aã]o|alternativa)\\s+)?[a-z]\\s*(?:[).:-].*)?$",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.DOTALL);
 
     private final ChatLanguageModel chatLanguageModel;
     private final ObjectMapper objectMapper;
@@ -91,23 +94,26 @@ public class AnswerEvaluationServiceImpl implements AnswerEvaluationService {
      * Fast-path determinístico: só resolve localmente quando o gabarito é uma letra única
      * e o estudante respondeu com o padrão esperado (letra solta, "letra A", alternativa colada).
      * Qualquer outro texto (incluindo pedidos de ajuda) segue para a avaliação via Gemini.
+     * A letra precisa vir sozinha ou seguida de delimitador ("B)", "B -"): "o que é espirometria"
+     * começa com "o " e era lida como a letra O, virando erro sem o Gemini reconhecer a dúvida.
      */
     private boolean isChoiceLetterFastPath(String student, String expected) {
         String expectedLetter = normalize(expected);
         if (expectedLetter.length() != 1) {
             return true;
         }
-        return CHOICE_LETTER.matcher(normalize(student)).find();
+        return LETTER_ANSWER.matcher(student).matches();
     }
 
     private AnswerEvaluationDto evaluateSemantically(String student, String expected, Flashcard flashcard) {
         try {
             String prompt = String.format("""
                     PERGUNTA: %s
-
+                    %s
                     GABARITO OFICIAL: %s
 
-                    RESPOSTA DO ESTUDANTE: %s""", flashcard.getQuestion(), expected, student);
+                    RESPOSTA DO ESTUDANTE: %s""",
+                    flashcard.getQuestion(), optionsBlock(flashcard), answerWithText(expected, flashcard), student);
 
             Response<AiMessage> response = chatLanguageModel.generate(List.of(
                     SystemMessage.from(SYSTEM_PROMPT),
@@ -154,15 +160,30 @@ public class AnswerEvaluationServiceImpl implements AnswerEvaluationService {
             return normalize(student).equals(expectedLetter);
         }
 
-        Matcher matcher = CHOICE_LETTER.matcher(normalize(student));
-        return matcher.find() && matcher.group(1).equals(expectedLetter);
+        return ChatInputUtils.choiceLetter(student)
+                .map(letter -> letter.equalsIgnoreCase(expectedLetter))
+                .orElse(false);
+    }
+
+    /**
+     * As alternativas chegam na ordem em que o estudante as viu (embaralhadas, D11). Sem elas o
+     * Gemini só via a letra do gabarito e não conseguia julgar quem respondeu com o texto da
+     * alternativa em vez da letra.
+     */
+    private String optionsBlock(Flashcard flashcard) {
+        List<String> options = OptionShuffler.parseOptions(flashcard.getOptionsJson());
+        return options.isEmpty() ? "" : "\nALTERNATIVAS:\n" + String.join("\n", options) + "\n";
+    }
+
+    private String answerWithText(String expected, Flashcard flashcard) {
+        String letter = expected.trim().toUpperCase();
+        return OptionShuffler.parseOptions(flashcard.getOptionsJson()).stream()
+                .filter(option -> option.trim().toUpperCase().startsWith(letter + ")"))
+                .findFirst()
+                .orElse(expected);
     }
 
     private String normalize(String value) {
-        return Normalizer.normalize(value, Normalizer.Form.NFD)
-                .replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
-                .toLowerCase()
-                .replaceAll("[^a-z0-9 ]", "")
-                .trim();
+        return ChatInputUtils.normalize(value);
     }
 }

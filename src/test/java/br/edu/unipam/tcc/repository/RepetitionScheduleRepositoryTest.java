@@ -23,9 +23,11 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Valida o filtro de matrícula ativa nas consultas de pendência contra um Postgres real com as
@@ -201,10 +203,134 @@ class RepetitionScheduleRepositoryTest {
         assertThat(encontrado.getFlashcard().getSubject().getName()).isEqualTo("Farmacologia IT");
     }
 
+    // =========================================================================
+    // Última posição da alternativa correta (V12, alternativas embaralhadas)
+    // =========================================================================
+
+    @Test
+    @DisplayName("A V12 deve criar last_correct_position como smallint opcional")
+    void v12DeveCriarColunaDaUltimaPosicaoCorreta() {
+        Object[] column = (Object[]) entityManager.getEntityManager().createNativeQuery(
+                        "SELECT data_type, is_nullable FROM information_schema.columns "
+                                + "WHERE table_name = 'tb_repetition_schedule' AND column_name = 'last_correct_position'")
+                .getSingleResult();
+
+        assertThat(column[0]).isEqualTo("smallint");
+        assertThat(column[1]).isEqualTo("YES");
+    }
+
+    @Test
+    @DisplayName("Agendamento novo nasce sem posição: a questão ainda não foi apresentada")
+    void agendamentoNovoNasceSemPosicao() {
+        enroll(medicina, true);
+        Subject farmacologia = subjectRepository.save(Subject.builder()
+                .course(medicina).code("IT_FARMACO").name("Farmacologia IT").build());
+        RepetitionSchedule agendado = scheduleFor(farmacologia, "Antibioticoterapia", TODAY);
+        entityManager.flush();
+        entityManager.clear();
+
+        assertThat(repetitionScheduleRepository.findById(agendado.getId()).orElseThrow().getLastCorrectPosition())
+                .isNull();
+    }
+
+    @Test
+    @DisplayName("Deve gravar a posição exibida sem mexer no ciclo MMEEBB nem na versão do agendamento")
+    void deveGravarPosicaoSemMexerNoCicloNemNaVersao() {
+        enroll(medicina, true);
+        Subject farmacologia = subjectRepository.save(Subject.builder()
+                .course(medicina).code("IT_FARMACO").name("Farmacologia IT").build());
+        RepetitionSchedule agendado = scheduleFor(farmacologia, "Antibioticoterapia", TODAY);
+        entityManager.flush();
+        Long versaoAntes = agendado.getVersion();
+        entityManager.clear();
+
+        int atualizados = repetitionScheduleRepository.updateLastCorrectPosition(agendado.getId(), (short) 3);
+        entityManager.clear();
+
+        RepetitionSchedule lido = repetitionScheduleRepository.findById(agendado.getId()).orElseThrow();
+        assertThat(atualizados).isEqualTo(1);
+        assertThat(lido.getLastCorrectPosition()).isEqualTo((short) 3);
+        assertThat(lido.getVersion()).isEqualTo(versaoAntes);
+        assertThat(lido.getNIndex()).isZero();
+        assertThat(lido.getIntervalDays()).isEqualTo(1);
+        assertThat(lido.getNextReviewDate()).isEqualTo(TODAY);
+    }
+
+    @Test
+    @DisplayName("A V12 deve recusar posição negativa")
+    void v12DeveRecusarPosicaoNegativa() {
+        enroll(medicina, true);
+        Subject farmacologia = subjectRepository.save(Subject.builder()
+                .course(medicina).code("IT_FARMACO").name("Farmacologia IT").build());
+        RepetitionSchedule agendado = scheduleFor(farmacologia, "Antibioticoterapia", TODAY);
+        entityManager.flush();
+
+        assertThatThrownBy(() -> entityManager.getEntityManager()
+                .createNativeQuery("UPDATE tb_repetition_schedule SET last_correct_position = -1 WHERE id = :id")
+                .setParameter("id", agendado.getId())
+                .executeUpdate())
+                .hasMessageContaining("last_correct_position");
+    }
+
     private RepetitionSchedule scheduleFor(Subject subject, String topic, LocalDate nextReviewDate) {
         Flashcard card = flashcardRepository.save(Flashcard.builder()
                 .subject(subject).topic(topic).question("Pergunta " + topic).answer("Resposta").build());
         return repetitionScheduleRepository.save(RepetitionSchedule.builder()
                 .student(student).flashcard(card).nextReviewDate(nextReviewDate).build());
+    }
+
+    // =========================================================================
+    // Limite diário: questão inativa fora da fila e contagem revisões x novas
+    // =========================================================================
+
+    @Test
+    @DisplayName("Questão desativada não deve aparecer em nenhuma consulta de pendência")
+    void questaoInativaNaoEntraEmNenhumaConsulta() {
+        enroll(medicina, true);
+        Subject cardiologia = subjectRepository.save(Subject.builder()
+                .course(medicina).code("IT_CARDIO_INATIVA").name("Cardiologia IT").build());
+        RepetitionSchedule inativa = scheduleFor(cardiologia, "Arritmias", TODAY);
+        inativa.getFlashcard().setActive(false);
+        flashcardRepository.save(inativa.getFlashcard());
+        entityManager.flush();
+        entityManager.clear();
+
+        // Só o card ativo do setUp (curso de Medicina) continua na fila.
+        assertThat(pendingCourseCodes()).containsExactly("IT_MED");
+        assertThat(repetitionScheduleRepository.findPendingReviewsByStudentAndSubject(
+                student.getId(), cardiologia.getId(), TODAY, ScheduleStatus.PENDING)).isEmpty();
+        assertThat(repetitionScheduleRepository
+                .countByStudentIdAndNextReviewDateLessThanEqualAndIsActiveTrue(student.getId(), TODAY)).isEqualTo(1);
+        assertThat(repetitionScheduleRepository
+                .countDueNewQuestionsByStudent(student.getId(), TODAY, ScheduleStatus.PENDING)).isEqualTo(1);
+        assertThat(repetitionScheduleRepository
+                .countDueSchedulesByTopic(student.getId(), cardiologia.getId(), "Arritmias", TODAY)).isZero();
+    }
+
+    @Test
+    @DisplayName("Deve separar revisões (já respondidas) de novas, no mesmo recorte da fila")
+    void deveContarRevisoesENovasSeparadamente() {
+        enroll(medicina, true);
+        enroll(sistemas, false);
+        Subject cardiologia = subjectRepository.save(Subject.builder()
+                .course(medicina).code("IT_CARDIO_CONTA").name("Cardiologia IT").build());
+        for (int i = 0; i < 3; i++) {
+            RepetitionSchedule revisao = scheduleFor(cardiologia, "Revisão " + i, TODAY.minusDays(i));
+            revisao.setLastReviewedAt(LocalDateTime.of(2026, 9, 1, 8, 0));
+            repetitionScheduleRepository.save(revisao);
+        }
+        scheduleFor(cardiologia, "Nova vencida", TODAY);
+        RepetitionSchedule futura = scheduleFor(cardiologia, "Revisão futura", TODAY.plusDays(3));
+        futura.setLastReviewedAt(LocalDateTime.of(2026, 9, 1, 8, 0));
+        repetitionScheduleRepository.save(futura);
+        entityManager.flush();
+
+        // Novas: a do setUp em Medicina + "Nova vencida". O card de Sistemas está fora (matrícula inativa).
+        assertThat(repetitionScheduleRepository
+                .countDueReviewsByStudent(student.getId(), TODAY, ScheduleStatus.PENDING)).isEqualTo(3);
+        assertThat(repetitionScheduleRepository
+                .countDueNewQuestionsByStudent(student.getId(), TODAY, ScheduleStatus.PENDING)).isEqualTo(2);
+        assertThat(repetitionScheduleRepository
+                .findPendingReviewsByStudent(student.getId(), TODAY, ScheduleStatus.PENDING)).hasSize(5);
     }
 }

@@ -1,8 +1,11 @@
 package br.edu.unipam.tcc.service;
 
+import br.edu.unipam.tcc.config.DailyLimitProperties;
 import br.edu.unipam.tcc.dto.AdaptiveReviewOutcomeDto;
 import br.edu.unipam.tcc.dto.AnswerEvaluationDto;
+import br.edu.unipam.tcc.dto.DailyReviewPlanDto;
 import br.edu.unipam.tcc.dto.IntentResultDto;
+import br.edu.unipam.tcc.dto.TutorContextDto;
 import br.edu.unipam.tcc.dto.TopicPerformanceDto;
 import br.edu.unipam.tcc.dto.UazapiWebhookDto;
 import br.edu.unipam.tcc.entity.Course;
@@ -13,6 +16,7 @@ import br.edu.unipam.tcc.entity.StudentCourse;
 import br.edu.unipam.tcc.entity.Subject;
 import br.edu.unipam.tcc.entity.enums.ChatIntent;
 import br.edu.unipam.tcc.entity.enums.ChatState;
+import br.edu.unipam.tcc.entity.enums.QuestionType;
 import br.edu.unipam.tcc.entity.enums.ScheduleStatus;
 import br.edu.unipam.tcc.entity.enums.TopicMastery;
 import br.edu.unipam.tcc.flow.StudentPerformanceFlowHandler;
@@ -20,14 +24,17 @@ import br.edu.unipam.tcc.flow.StudentSettingsFlowHandler;
 import br.edu.unipam.tcc.repository.CourseRepository;
 import br.edu.unipam.tcc.repository.FlashcardRepository;
 import br.edu.unipam.tcc.repository.RepetitionScheduleRepository;
+import br.edu.unipam.tcc.repository.ReviewAttemptRepository;
 import br.edu.unipam.tcc.repository.StudentCourseRepository;
 import br.edu.unipam.tcc.repository.StudentRepository;
 import br.edu.unipam.tcc.messaging.OutgoingMessagePublisher;
 import br.edu.unipam.tcc.observability.MmeebbMetrics;
 import br.edu.unipam.tcc.repository.SubjectRepository;
 import br.edu.unipam.tcc.service.impl.ChatFlowOrchestratorImpl;
+import br.edu.unipam.tcc.service.impl.DailyReviewQueueServiceImpl;
 import br.edu.unipam.tcc.session.ChatSessionState;
 import br.edu.unipam.tcc.session.ChatSessionStore;
+import br.edu.unipam.tcc.util.OptionShuffler;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -49,6 +56,7 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -79,7 +87,9 @@ class ChatFlowOrchestratorImplTest {
     @Mock private FlashcardRepository flashcardRepository;
     @Mock private RepetitionScheduleRepository repetitionScheduleRepository;
     @Mock private AdaptiveReviewService adaptiveReviewService;
-    @Mock private SubjectRagService subjectRagService;
+    @Mock private DailyReviewQueueService dailyReviewQueueService;
+    @Mock private ReviewAttemptRepository reviewAttemptRepository;
+    @Mock private AiTutorService aiTutorService;
     @Mock private IntentRouterService intentRouterService;
     @Mock private AnswerEvaluationService answerEvaluationService;
     @Mock private StudentOnboardingService studentOnboardingService;
@@ -89,6 +99,8 @@ class ChatFlowOrchestratorImplTest {
     // 02:30 UTC do dia 18 equivale a 23:30 do dia 17 em Brasília: prova que a data vem do fuso de São Paulo.
     @Spy private Clock clock = Clock.fixed(Instant.parse("2026-09-18T02:30:00Z"), ZoneId.of("America/Sao_Paulo"));
     @Mock private OutgoingMessagePublisher outgoingMessagePublisher;
+    // Embaralhador real com semente fixa: os testes conferem a regra, não um mock dela.
+    @Spy private OptionShuffler optionShuffler = new OptionShuffler(new Random(42));
 
     @InjectMocks private ChatFlowOrchestratorImpl orchestrator;
 
@@ -96,6 +108,7 @@ class ChatFlowOrchestratorImplTest {
     private Course course;
     private Subject subject;
     private Flashcard flashcard;
+    private DailyReviewQueueServiceImpl dailyQueue;
 
     @BeforeEach
     void setUp() {
@@ -124,6 +137,15 @@ class ChatFlowOrchestratorImplTest {
         // Sem estímulo adaptativo, a fila chega ao aluno na mesma ordem em que veio do banco.
         when(adaptiveReviewService.prioritize(any(), anyList()))
                 .thenAnswer(invocation -> invocation.getArgument(1));
+
+        // Limite diário real sobre os repositórios mockados: os testes de conversa continuam
+        // descrevendo a fila pelo banco (stubPending) e exercitam o corte de verdade.
+        dailyQueue = new DailyReviewQueueServiceImpl(repetitionScheduleRepository, reviewAttemptRepository,
+                adaptiveReviewService, new DailyLimitProperties(20, 5, 100, 0.25), clock);
+        when(dailyReviewQueueService.planToday(any()))
+                .thenAnswer(invocation -> dailyQueue.planToday(invocation.getArgument(0)));
+        when(dailyReviewQueueService.summarizeToday(any()))
+                .thenAnswer(invocation -> dailyQueue.summarizeToday(invocation.getArgument(0)));
     }
 
     private UazapiWebhookDto message(String text) {
@@ -235,9 +257,9 @@ class ChatFlowOrchestratorImplTest {
         when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
         when(studentOnboardingService.register(PHONE, "Maria Silva", "12345", course.getId(), 8))
                 .thenReturn(student);
-        when(repetitionScheduleRepository
-                .countByStudentIdAndNextReviewDateLessThanEqualAndIsActiveTrue(eq(student.getId()), any()))
-                .thenReturn(12L);
+        when(repetitionScheduleRepository.countDueNewQuestionsByStudent(
+                eq(student.getId()), any(), eq(ScheduleStatus.PENDING)))
+                .thenReturn(381L);
 
         orchestrator.processIncomingMessage(message("8"));
 
@@ -247,7 +269,9 @@ class ChatFlowOrchestratorImplTest {
 
         String sent = lastSentMessage();
         assertTrue(sent.contains("Cadastro concluído, Maria"));
-        assertTrue(sent.contains("12"));
+        // O total do banco e o teto diário, não "Preparei 381 questões" para responder hoje.
+        assertTrue(sent.contains("Seu banco tem *381* questão(ões). Vou te enviar até *20* por dia"), sent);
+        assertFalse(sent.contains("Preparei"), sent);
         assertTrue(sent.contains("*08:00*"));
         assertTrue(sent.contains("*configurações*"));
     }
@@ -312,8 +336,8 @@ class ChatFlowOrchestratorImplTest {
     }
 
     @Test
-    @DisplayName("Deve responder dúvida em texto livre pelo RAG e restringir a busca à disciplina citada")
-    void shouldAnswerFreeTextDoubtScopedToMentionedSubject() {
+    @DisplayName("Deve responder dúvida em texto livre pelo tutor com a disciplina citada no contexto")
+    void shouldAnswerFreeTextDoubtWithMentionedSubjectInContext() {
         ChatSessionState session = registeredSession(ChatState.MAIN_MENU);
         when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
         when(intentRouterService.classify(anyString()))
@@ -321,29 +345,76 @@ class ChatFlowOrchestratorImplTest {
         when(subjectRepository.findByCourseIdAndActiveTrueAndNameContainingIgnoreCase(course.getId(), "cardiologia"))
                 .thenReturn(List.of(subject));
         when(subjectRepository.findById(subject.getId())).thenReturn(Optional.of(subject));
-        when(subjectRagService.answerDoubt(anyString(), eq(subject.getId())))
+        when(aiTutorService.answer(any(TutorContextDto.class), anyString()))
                 .thenReturn("A cardioversão é indicada na instabilidade.");
 
         orchestrator.processIncomingMessage(message("tenho uma dúvida de cardiologia sobre fibrilação atrial"));
 
-        verify(subjectRagService).answerDoubt(
-                "tenho uma dúvida de cardiologia sobre fibrilação atrial", subject.getId());
-        assertEquals(ChatState.RAG_DOUBT_MODE, session.getCurrentState());
+        ArgumentCaptor<TutorContextDto> context = ArgumentCaptor.forClass(TutorContextDto.class);
+        verify(aiTutorService).answer(context.capture(),
+                eq("tenho uma dúvida de cardiologia sobre fibrilação atrial"));
+        assertEquals("Cardiologia", context.getValue().subjectName());
+        assertNull(context.getValue().reviewQuestion());
+        assertEquals(ChatState.DOUBT_MODE, session.getCurrentState());
         assertEquals(subject.getId(), session.getSelectedSubjectId());
         assertTrue(lastSentMessage().contains("Cardiologia"));
     }
 
     @Test
-    @DisplayName("Deve consultar o acervo geral quando não houver disciplina selecionada na sessão")
-    void shouldQueryGlobalRagWhenNoSubjectSelected() {
-        ChatSessionState session = registeredSession(ChatState.RAG_DOUBT_MODE);
+    @DisplayName("Deve enviar ao tutor o perfil acadêmico do aluno como contexto")
+    void shouldSendStudentProfileAsTutorContext() {
+        ChatSessionState session = registeredSession(ChatState.DOUBT_MODE);
         when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
-        when(subjectRagService.answerDoubt(anyString(), eq(null))).thenReturn("Resposta geral.");
+        when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
+        when(courseRepository.findById(course.getId())).thenReturn(Optional.of(course));
+        when(studentCourseRepository.findByStudentIdAndCourseId(student.getId(), course.getId()))
+                .thenReturn(Optional.of(StudentCourse.builder()
+                        .student(student).course(course).academicPeriod(5).build()));
+        when(aiTutorService.answer(any(TutorContextDto.class), anyString())).thenReturn("Resposta.");
 
         orchestrator.processIncomingMessage(message("o que é sepse?"));
 
-        verify(subjectRagService).answerDoubt("o que é sepse?", null);
-        assertTrue(lastSentMessage().contains("Acervo geral"));
+        ArgumentCaptor<TutorContextDto> context = ArgumentCaptor.forClass(TutorContextDto.class);
+        verify(aiTutorService).answer(context.capture(), eq("o que é sepse?"));
+        TutorContextDto sent = context.getValue();
+        assertEquals(PHONE, sent.phoneNumber());
+        assertEquals(student.displayName(), sent.studentName());
+        assertEquals("Medicina", sent.courseName());
+        assertEquals(5, sent.academicPeriod());
+        assertNull(sent.subjectName());
+        assertNull(sent.reviewQuestion());
+    }
+
+    @Test
+    @DisplayName("Deve responder a dúvida mesmo sem cadastro, curso ou matrícula encontrados")
+    void shouldAnswerDoubtEvenWhenProfileIsUnknown() {
+        ChatSessionState session = registeredSession(ChatState.DOUBT_MODE);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+        when(aiTutorService.answer(any(TutorContextDto.class), anyString())).thenReturn("Resposta.");
+
+        orchestrator.processIncomingMessage(message("o que é sepse?"));
+
+        ArgumentCaptor<TutorContextDto> context = ArgumentCaptor.forClass(TutorContextDto.class);
+        verify(aiTutorService).answer(context.capture(), eq("o que é sepse?"));
+        assertNull(context.getValue().studentName());
+        assertNull(context.getValue().courseName());
+        assertNull(context.getValue().academicPeriod());
+        assertTrue(lastSentMessage().contains("Resposta."));
+    }
+
+    @Test
+    @DisplayName("Deve rotular a resposta como tema livre quando não houver disciplina em foco")
+    void shouldLabelAnswerAsFreeTopicWhenNoSubjectSelected() {
+        ChatSessionState session = registeredSession(ChatState.DOUBT_MODE);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+        when(aiTutorService.answer(any(TutorContextDto.class), anyString())).thenReturn("Resposta geral.");
+
+        orchestrator.processIncomingMessage(message("o que é sepse?"));
+
+        String sent = lastSentMessage();
+        assertTrue(sent.contains("Tema livre"));
+        assertTrue(sent.contains("Resposta geral."));
+        assertFalse(sent.contains("Acervo"));
     }
 
     @Test
@@ -355,7 +426,10 @@ class ChatFlowOrchestratorImplTest {
         orchestrator.processIncomingMessage(message("2"));
 
         verify(intentRouterService, never()).classify(anyString());
-        assertEquals(ChatState.RAG_DOUBT_MODE, session.getCurrentState());
+        assertEquals(ChatState.DOUBT_MODE, session.getCurrentState());
+        String sent = lastSentMessage();
+        assertTrue(sent.contains("Modo Dúvidas"));
+        assertFalse(sent.contains("acervo"));
     }
 
     // =========================================================================
@@ -388,8 +462,7 @@ class ChatFlowOrchestratorImplTest {
         verify(adaptiveReviewService).processAnswer(eq(student), eq(flashcard), eq(true), any());
 
         String sent = lastSentMessage();
-        assertTrue(sent.contains("Resposta correta"));
-        assertTrue(sent.contains("4 dia(s)"));
+        assertTrue(sent.startsWith("✅ *Correto!*\n📅 Próximo reforço em *4 dias* (2^2)"), sent);
         assertTrue(sent.contains("É exatamente a conduta indicada."));
         assertFalse(sent.contains("Ajuste personalizado"));
         assertEquals(ChatState.MAIN_MENU, session.getCurrentState());
@@ -449,8 +522,8 @@ class ChatFlowOrchestratorImplTest {
         orchestrator.processIncomingMessage(message("não sei"));
 
         String sent = lastSentMessage();
-        assertTrue(sent.contains("Intervalo recuado para *16 dia(s)*"));
-        assertFalse(sent.contains("Intervalo reiniciado"));
+        assertTrue(sent.contains("📅 Ciclo recuado, sem voltar ao zero: próximo reforço em *16 dias* (2^4)."), sent);
+        assertFalse(sent.contains("Ciclo reiniciado"));
         assertTrue(sent.contains("tratei isto como um lapso"));
         assertTrue(sent.contains("Reforço dirigido"));
         assertTrue(sent.contains("*2* questão(ões)"));
@@ -519,13 +592,13 @@ class ChatFlowOrchestratorImplTest {
         orchestrator.processIncomingMessage(message("massagem cardíaca"));
 
         String sent = lastSentMessage();
-        assertTrue(sent.contains("Resposta incorreta"));
-        assertTrue(sent.contains("Cardioversão elétrica sincronizada"));
+        assertTrue(sent.startsWith("❌ *Não foi dessa vez.*\n✔️ Correta: *Cardioversão elétrica sincronizada*\n"
+                + "📅 Ciclo reiniciado: próximo reforço em *1 dia* (2^0), para consolidar."), sent);
     }
 
     @Test
-    @DisplayName("Deve consultar o RAG e reenviar a questão quando o aluno tiver dúvida em revisão")
-    void shouldQueryRagAndResendQuestionWhenDoubtDuringReview() {
+    @DisplayName("Deve pedir ajuda ao tutor com a questão em revisão e reenviá-la sem tocar no MMEEBB")
+    void shouldAskTutorWithReviewQuestionAndResendItWhenDoubtDuringReview() {
         ChatSessionState session = registeredSession(ChatState.REVIEW_MODE);
         session.setCurrentFlashcardId(flashcard.getId());
 
@@ -533,18 +606,25 @@ class ChatFlowOrchestratorImplTest {
         when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
         when(flashcardRepository.findById(flashcard.getId())).thenReturn(Optional.of(flashcard));
         when(flashcardRepository.findSubjectIdById(flashcard.getId())).thenReturn(Optional.of(subject.getId()));
+        when(subjectRepository.findById(subject.getId())).thenReturn(Optional.of(subject));
         when(answerEvaluationService.evaluate(anyString(), eq(flashcard)))
                 .thenReturn(AnswerEvaluationDto.doubt());
-        when(subjectRagService.answerDoubt(anyString(), eq(subject.getId())))
-                .thenReturn("A cardioversão elétrica sincronizada é indicada porque...");
+        when(aiTutorService.answer(any(TutorContextDto.class), anyString()))
+                .thenReturn("Pense no que define instabilidade hemodinâmica.");
 
         orchestrator.processIncomingMessage(message("não entendi, pode explicar essa questão?"));
 
-        verify(subjectRagService).answerDoubt(anyString(), eq(subject.getId()));
+        ArgumentCaptor<TutorContextDto> context = ArgumentCaptor.forClass(TutorContextDto.class);
+        verify(aiTutorService).answer(context.capture(), eq("não entendi, pode explicar essa questão?"));
+        TutorContextDto.ReviewQuestion review = context.getValue().reviewQuestion();
+        assertEquals("Arritmias", review.topic());
+        assertEquals("Qual a primeira conduta na FA instável?", review.question());
+        assertEquals("Cardioversão elétrica sincronizada", review.answer());
+        assertEquals("Cardiologia", context.getValue().subjectName());
         verify(adaptiveReviewService, never()).processAnswer(any(), any(), anyBoolean(), any());
 
         String sent = lastSentMessage();
-        assertTrue(sent.contains("cardioversão elétrica sincronizada é indicada"));
+        assertTrue(sent.contains("Pense no que define instabilidade hemodinâmica."));
         assertTrue(sent.contains("Qual a primeira conduta na FA instável?"));
     }
 
@@ -560,12 +640,270 @@ class ChatFlowOrchestratorImplTest {
         when(flashcardRepository.findSubjectIdById(flashcard.getId())).thenReturn(Optional.of(subject.getId()));
         when(answerEvaluationService.evaluate(anyString(), eq(flashcard)))
                 .thenReturn(AnswerEvaluationDto.doubt());
-        when(subjectRagService.answerDoubt(anyString(), eq(subject.getId()))).thenReturn("Explicação.");
+        when(aiTutorService.answer(any(TutorContextDto.class), anyString())).thenReturn("Explicação.");
 
         orchestrator.processIncomingMessage(message("por que não é outra conduta?"));
 
         assertEquals(ChatState.REVIEW_MODE, session.getCurrentState());
         assertEquals(flashcard.getId(), session.getCurrentFlashcardId());
+    }
+
+    // =========================================================================
+    // Alternativas embaralhadas (D11) e formato da questão no WhatsApp (D12)
+    // =========================================================================
+
+    private static final List<String> MC_OPTIONS = List.of(
+            "A) Cardioversão elétrica sincronizada", "B) Amiodarona venosa",
+            "C) Adenosina em bolus", "D) Observação clínica");
+    // Ordem exibida [2, 0, 3, 1]: A=Adenosina, B=Cardioversão (correta), C=Observação, D=Amiodarona.
+    private static final List<Integer> SHOWN_ORDER = List.of(2, 0, 3, 1);
+    private static final String SHOWN_OPTIONS = "*A)* Adenosina em bolus\n*B)* Cardioversão elétrica sincronizada\n"
+            + "*C)* Observação clínica\n*D)* Amiodarona venosa";
+
+    private Flashcard multipleChoice(long id) {
+        Flashcard card = Flashcard.builder()
+                .subject(subject)
+                .topic("Cardiologia - Arritmias")
+                .questionType(QuestionType.MULTIPLE_CHOICE)
+                .question("Qual a primeira conduta na FA com instabilidade hemodinâmica?")
+                .answer("A")
+                .optionsJson("[\"A) Cardioversão elétrica sincronizada\", \"B) Amiodarona venosa\", "
+                        + "\"C) Adenosina em bolus\", \"D) Observação clínica\"]")
+                .explanation("Instabilidade hemodinâmica pede cardioversão elétrica sincronizada imediata.")
+                .active(true)
+                .build();
+        card.setId(id);
+        return card;
+    }
+
+    private RepetitionSchedule scheduleOf(Flashcard card, long id, Integer lastCorrectPosition) {
+        RepetitionSchedule schedule = RepetitionSchedule.builder()
+                .student(student).flashcard(card).status(ScheduleStatus.PENDING)
+                .lastCorrectPosition(lastCorrectPosition == null ? null : lastCorrectPosition.shortValue())
+                .build();
+        schedule.setId(id);
+        return schedule;
+    }
+
+    private ChatSessionState reviewingShownOrder(Flashcard card) {
+        ChatSessionState session = registeredSession(ChatState.REVIEW_MODE);
+        session.setCurrentFlashcardId(card.getId());
+        session.setCurrentOptionOrder(SHOWN_ORDER);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+        when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
+        when(flashcardRepository.findById(card.getId())).thenReturn(Optional.of(card));
+        return session;
+    }
+
+    private void stubAnswerOutcome(Flashcard card, boolean correct, int nIndex, int intervalDays, boolean lapse) {
+        RepetitionSchedule updated = RepetitionSchedule.builder()
+                .student(student).flashcard(card).nIndex(nIndex).intervalDays(intervalDays)
+                .status(ScheduleStatus.PENDING).build();
+        when(adaptiveReviewService.processAnswer(eq(student), any(Flashcard.class), eq(correct), any()))
+                .thenReturn(outcome(updated, TopicMastery.SEM_DADOS, 0.0, false, lapse, 0));
+    }
+
+    private void stubPending(RepetitionSchedule... schedules) {
+        when(repetitionScheduleRepository.findPendingReviewsByStudent(
+                eq(student.getId()), any(LocalDate.class), eq(ScheduleStatus.PENDING)))
+                .thenReturn(List.of(schedules));
+    }
+
+    @Test
+    @DisplayName("Deve apresentar a questão no formato novo, com contador e alternativas legíveis, nunca o JSON cru")
+    void shouldPresentQuestionInNewFormat() {
+        ChatSessionState session = registeredSession(ChatState.MAIN_MENU);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+        when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
+        Flashcard card = multipleChoice(300L);
+        stubPending(scheduleOf(card, 30L, null), scheduleOf(multipleChoice(301L), 31L, null));
+
+        orchestrator.processIncomingMessage(message("1"));
+
+        String sent = lastSentMessage();
+        assertTrue(sent.startsWith("📚 *Revisão MMEEBB* · faltam *2* hoje (2 novas)\n🏷️ _Cardiologia - Arritmias_\n\n"
+                + "❓ Qual a primeira conduta na FA com instabilidade hemodinâmica?\n\n*A)* "), sent);
+        assertTrue(sent.endsWith("\n\n✍️ _Responda com a letra (ex.: *B*)._\n_Dúvida? Pergunte — não conta como erro._"), sent);
+        for (String letter : List.of("A", "B", "C", "D")) {
+            assertTrue(sent.contains("\n*" + letter + ")* "), sent);
+        }
+        assertFalse(sent.contains("[\""), sent);
+        assertFalse(sent.contains("Opções:"), sent);
+        assertFalse(sent.contains("%n"), sent);
+    }
+
+    @Test
+    @DisplayName("Ao apresentar, deve salvar a ordem na sessão e gravar no agendamento uma posição correta diferente da última")
+    void shouldSaveOrderAndRecordNewCorrectPosition() {
+        for (int last = 0; last < MC_OPTIONS.size(); last++) {
+            org.mockito.Mockito.clearInvocations(repetitionScheduleRepository, outgoingMessagePublisher);
+            ChatSessionState session = registeredSession(ChatState.MAIN_MENU);
+            when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+            when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
+            Flashcard card = multipleChoice(300L);
+            stubPending(scheduleOf(card, 30L, last));
+
+            orchestrator.processIncomingMessage(message("1"));
+
+            List<Integer> order = session.getCurrentOptionOrder();
+            assertEquals(4, order.size());
+            int correctPosition = order.indexOf(0);
+            assertTrue(correctPosition != last, "a correta repetiu a posição " + last);
+            verify(repetitionScheduleRepository).updateLastCorrectPosition(30L, (short) correctPosition);
+            String letter = String.valueOf((char) ('A' + correctPosition));
+            assertTrue(lastSentMessage().contains("*" + letter + ")* Cardioversão elétrica sincronizada"));
+        }
+    }
+
+    @Test
+    @DisplayName("Depois de uma dúvida, deve reenviar a questão na mesma ordem, sem sortear nem gravar posição")
+    void shouldResendSameOrderAfterDoubt() {
+        Flashcard card = multipleChoice(300L);
+        ChatSessionState session = reviewingShownOrder(card);
+        when(flashcardRepository.findSubjectIdById(card.getId())).thenReturn(Optional.of(subject.getId()));
+        when(answerEvaluationService.evaluate(anyString(), any(Flashcard.class))).thenReturn(AnswerEvaluationDto.doubt());
+        when(aiTutorService.answer(any(TutorContextDto.class), anyString())).thenReturn("Pense na instabilidade.");
+        stubPending(scheduleOf(card, 30L, 1), scheduleOf(multipleChoice(301L), 31L, null));
+
+        orchestrator.processIncomingMessage(message("por que não é a adenosina?"));
+
+        String sent = lastSentMessage();
+        assertTrue(sent.contains(SHOWN_OPTIONS), sent);
+        assertTrue(sent.contains("faltam *2* hoje"), sent);
+        assertEquals(SHOWN_ORDER, session.getCurrentOptionOrder());
+        verify(repetitionScheduleRepository, never()).updateLastCorrectPosition(any(), any());
+    }
+
+    @Test
+    @DisplayName("O tutor deve receber alternativas e gabarito na ordem exibida ao aluno")
+    void tutorShouldReceiveDisplayedOptionsAndAnswer() {
+        Flashcard card = multipleChoice(300L);
+        reviewingShownOrder(card);
+        when(answerEvaluationService.evaluate(anyString(), any(Flashcard.class))).thenReturn(AnswerEvaluationDto.doubt());
+        when(aiTutorService.answer(any(TutorContextDto.class), anyString())).thenReturn("Explicação.");
+
+        orchestrator.processIncomingMessage(message("não entendi"));
+
+        ArgumentCaptor<TutorContextDto> context = ArgumentCaptor.forClass(TutorContextDto.class);
+        verify(aiTutorService).answer(context.capture(), eq("não entendi"));
+        TutorContextDto.ReviewQuestion review = context.getValue().reviewQuestion();
+        assertEquals("B", review.answer());
+        assertEquals(List.of("A) Adenosina em bolus", "B) Cardioversão elétrica sincronizada",
+                "C) Observação clínica", "D) Amiodarona venosa"), OptionShuffler.parseOptions(review.options()));
+    }
+
+    @Test
+    @DisplayName("Deve corrigir pela letra exibida e mandar ao MMEEBB a questão original")
+    void shouldGradeByDisplayedLetter() {
+        Flashcard card = multipleChoice(300L);
+        reviewingShownOrder(card);
+        when(answerEvaluationService.evaluate(anyString(), any(Flashcard.class))).thenReturn(AnswerEvaluationDto.accepted());
+        stubAnswerOutcome(card, true, 2, 4, false);
+        stubPending();
+
+        orchestrator.processIncomingMessage(message("B"));
+
+        ArgumentCaptor<Flashcard> graded = ArgumentCaptor.forClass(Flashcard.class);
+        verify(answerEvaluationService).evaluate(eq("B"), graded.capture());
+        assertEquals("B", graded.getValue().getAnswer());
+        assertEquals(List.of("A) Adenosina em bolus", "B) Cardioversão elétrica sincronizada",
+                "C) Observação clínica", "D) Amiodarona venosa"), OptionShuffler.parseOptions(graded.getValue().getOptionsJson()));
+
+        ArgumentCaptor<Flashcard> scheduled = ArgumentCaptor.forClass(Flashcard.class);
+        verify(adaptiveReviewService).processAnswer(eq(student), scheduled.capture(), eq(true), any());
+        assertEquals("A", scheduled.getValue().getAnswer());
+        assertEquals(card.getOptionsJson(), scheduled.getValue().getOptionsJson());
+    }
+
+    @Test
+    @DisplayName("Sessão antiga, sem a ordem salva, deve corrigir pela ordem original")
+    void oldSessionWithoutOrderGradesByOriginalOrder() {
+        Flashcard card = multipleChoice(300L);
+        ChatSessionState session = reviewingShownOrder(card);
+        session.setCurrentOptionOrder(null);
+        when(answerEvaluationService.evaluate(anyString(), any(Flashcard.class))).thenReturn(AnswerEvaluationDto.accepted());
+        stubAnswerOutcome(card, true, 1, 2, false);
+        stubPending();
+
+        orchestrator.processIncomingMessage(message("A"));
+
+        ArgumentCaptor<Flashcard> graded = ArgumentCaptor.forClass(Flashcard.class);
+        verify(answerEvaluationService).evaluate(eq("A"), graded.capture());
+        assertEquals("A", graded.getValue().getAnswer());
+        assertEquals(MC_OPTIONS, OptionShuffler.parseOptions(graded.getValue().getOptionsJson()));
+        assertTrue(lastSentMessage().contains("✅ *Correto!* Alternativa *A*"));
+    }
+
+    @Test
+    @DisplayName("Acerto: letra exibida, próximo reforço em dias e a explicação como 'Por quê'")
+    void correctAnswerFeedbackFormat() {
+        Flashcard card = multipleChoice(300L);
+        ChatSessionState session = reviewingShownOrder(card);
+        when(answerEvaluationService.evaluate(anyString(), any(Flashcard.class))).thenReturn(AnswerEvaluationDto.accepted());
+        stubAnswerOutcome(card, true, 2, 4, false);
+        stubPending();
+
+        orchestrator.processIncomingMessage(message("b"));
+
+        String sent = lastSentMessage();
+        assertTrue(sent.startsWith("✅ *Correto!* Alternativa *B*\n📅 Próximo reforço em *4 dias* (2^2)\n\n"), sent);
+        assertTrue(sent.contains("💡 *Por quê:* Instabilidade hemodinâmica pede cardioversão elétrica sincronizada imediata."), sent);
+        assertTrue(sent.contains("Todas as revisões de hoje foram concluídas"), sent);
+        assertNull(session.getCurrentOptionOrder());
+        assertFalse(sent.contains("%n"));
+    }
+
+    @Test
+    @DisplayName("Erro: letra marcada, correta com o texto, ciclo reiniciado, separador e a próxima questão")
+    void wrongAnswerFeedbackFormatAndNextQuestion() {
+        Flashcard card = multipleChoice(300L);
+        ChatSessionState session = reviewingShownOrder(card);
+        when(answerEvaluationService.evaluate(anyString(), any(Flashcard.class))).thenReturn(AnswerEvaluationDto.rejected());
+        stubAnswerOutcome(card, false, 0, 1, false);
+        Flashcard next = multipleChoice(301L);
+        stubPending(scheduleOf(next, 31L, null));
+
+        orchestrator.processIncomingMessage(message("C"));
+
+        String sent = lastSentMessage();
+        assertTrue(sent.startsWith("❌ *Não foi dessa vez.* Você marcou *C*.\n"
+                + "✔️ Correta: *B)* Cardioversão elétrica sincronizada\n"
+                + "📅 Ciclo reiniciado: próximo reforço em *1 dia* (2^0), para consolidar.\n\n"), sent);
+        assertTrue(sent.contains("💡 *Por quê:* "), sent);
+        assertTrue(sent.contains("\n\n━━━━━━━━━━\n\n📚 *Revisão MMEEBB* · faltam *1* hoje"), sent);
+        assertEquals(next.getId(), session.getCurrentFlashcardId());
+        int nextPosition = session.getCurrentOptionOrder().indexOf(0);
+        verify(repetitionScheduleRepository).updateLastCorrectPosition(31L, (short) nextPosition);
+    }
+
+    @Test
+    @DisplayName("Erro em texto livre não deve inventar a letra marcada")
+    void wrongFreeTextAnswerDoesNotClaimALetter() {
+        Flashcard card = multipleChoice(300L);
+        reviewingShownOrder(card);
+        when(answerEvaluationService.evaluate(anyString(), any(Flashcard.class))).thenReturn(AnswerEvaluationDto.rejected());
+        stubAnswerOutcome(card, false, 0, 1, false);
+        stubPending();
+
+        orchestrator.processIncomingMessage(message("amiodarona"));
+
+        String sent = lastSentMessage();
+        assertTrue(sent.startsWith("❌ *Não foi dessa vez.*\n✔️ Correta: *B)* Cardioversão elétrica sincronizada\n"), sent);
+        assertFalse(sent.contains("Você marcou"), sent);
+    }
+
+    @Test
+    @DisplayName("Sem revisões pendentes, não deve sortear ordem nem gravar posição")
+    void shouldNotShuffleWithoutPendingReviews() {
+        ChatSessionState session = registeredSession(ChatState.MAIN_MENU);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+        when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
+        stubPending();
+
+        orchestrator.processIncomingMessage(message("1"));
+
+        assertNull(session.getCurrentOptionOrder());
+        verify(repetitionScheduleRepository, never()).updateLastCorrectPosition(any(), any());
     }
 
     @Test
@@ -589,7 +927,7 @@ class ChatFlowOrchestratorImplTest {
     // =========================================================================
 
     @Test
-    @DisplayName("Deve encerrar a sessão e limpar o flashcard em curso ao receber 'sair'")
+    @DisplayName("Deve encerrar a sessão, limpar o flashcard em curso e esquecer a conversa ao receber 'sair'")
     void shouldHandleExitCommand() {
         ChatSessionState session = registeredSession(ChatState.REVIEW_MODE);
         session.setCurrentFlashcardId(flashcard.getId());
@@ -600,6 +938,19 @@ class ChatFlowOrchestratorImplTest {
         assertEquals(ChatState.MAIN_MENU, session.getCurrentState());
         assertEquals(null, session.getCurrentFlashcardId());
         assertTrue(lastSentMessage().contains("Até logo"));
+        verify(aiTutorService).clearConversation(PHONE);
+    }
+
+    @Test
+    @DisplayName("Voltar ao menu não deve apagar a conversa com o tutor")
+    void shouldKeepTutorHistoryOnMenuReset() {
+        ChatSessionState session = registeredSession(ChatState.DOUBT_MODE);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+
+        orchestrator.processIncomingMessage(message("menu"));
+
+        assertEquals(ChatState.MAIN_MENU, session.getCurrentState());
+        verify(aiTutorService, never()).clearConversation(anyString());
     }
 
     @Test
@@ -782,5 +1133,172 @@ class ChatFlowOrchestratorImplTest {
 
         verify(repetitionScheduleRepository).findPendingReviewsByStudent(
                 student.getId(), LocalDate.of(2026, 9, 17), ScheduleStatus.PENDING);
+    }
+
+    // =========================================================================
+    // Limite diário de questões
+    // =========================================================================
+
+    private RepetitionSchedule reviewedScheduleOf(Flashcard card, long id) {
+        RepetitionSchedule schedule = scheduleOf(card, id, null);
+        schedule.setLastReviewedAt(java.time.LocalDateTime.of(2026, 9, 10, 9, 0));
+        return schedule;
+    }
+
+    private RepetitionSchedule[] newSchedules(int count, long firstId) {
+        RepetitionSchedule[] schedules = new RepetitionSchedule[count];
+        for (int i = 0; i < count; i++) {
+            schedules[i] = scheduleOf(multipleChoice(firstId + i), firstId + i, null);
+        }
+        return schedules;
+    }
+
+    private void stubAnsweredToday(long answered) {
+        when(reviewAttemptRepository.countAnsweredBetween(eq(student.getId()), any(), any())).thenReturn(answered);
+    }
+
+    @Test
+    @DisplayName("Cabeçalho da revisão deve detalhar quantas são revisões e quantas são novas")
+    void headerShouldBreakDownReviewsAndNewQuestions() {
+        ChatSessionState session = registeredSession(ChatState.MAIN_MENU);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+        when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
+        stubPending(scheduleOf(multipleChoice(400L), 40L, null),
+                reviewedScheduleOf(multipleChoice(401L), 41L),
+                reviewedScheduleOf(multipleChoice(402L), 42L));
+
+        orchestrator.processIncomingMessage(message("1"));
+
+        String sent = lastSentMessage();
+        assertTrue(sent.startsWith("📚 *Revisão MMEEBB* · faltam *3* hoje (2 revisões + 1 nova)\n"), sent);
+        // A revisão vencida vem antes da nova, mesmo estando depois dela na ordem do banco.
+        assertEquals(401L, session.getCurrentFlashcardId());
+    }
+
+    @Test
+    @DisplayName("Primeiro dia com 381 questões deve mostrar só o limite padrão de 20, não 'faltam 381 hoje'")
+    void firstDayShouldBeCappedAtDefaultLimit() {
+        ChatSessionState session = registeredSession(ChatState.MAIN_MENU);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+        when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
+        stubPending(newSchedules(381, 1000L));
+
+        orchestrator.processIncomingMessage(message("1"));
+
+        String sent = lastSentMessage();
+        assertTrue(sent.startsWith("📚 *Revisão MMEEBB* · faltam *20* hoje (20 novas)\n"), sent);
+        assertEquals(ChatState.REVIEW_MODE, session.getCurrentState());
+    }
+
+    @Test
+    @DisplayName("Com a meta do dia cumprida, 'revisar' deve avisar quantas seguem na fila e voltar ao menu")
+    void reviewRequestAfterGoalShouldReportGoalReached() {
+        ChatSessionState session = registeredSession(ChatState.MAIN_MENU);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+        when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
+        stubAnsweredToday(20);
+        stubPending(newSchedules(361, 1000L));
+
+        orchestrator.processIncomingMessage(message("1"));
+
+        String sent = lastSentMessage();
+        assertTrue(sent.contains("🎯 *Meta de hoje concluída!* Você respondeu *20* questão(ões) hoje."), sent);
+        assertTrue(sent.contains("Ainda há *361* na fila: elas chegam nos próximos dias, até *20* por dia."), sent);
+        assertFalse(sent.contains("Revisão MMEEBB"), sent);
+        assertEquals(ChatState.MAIN_MENU, session.getCurrentState());
+        verify(repetitionScheduleRepository, never()).updateLastCorrectPosition(any(), any());
+    }
+
+    @Test
+    @DisplayName("Ao responder a última questão do limite, deve fechar com a meta concluída em vez da próxima questão")
+    void lastAnswerWithinLimitShouldCloseWithGoalReached() {
+        Flashcard card = multipleChoice(300L);
+        ChatSessionState session = reviewingShownOrder(card);
+        when(answerEvaluationService.evaluate(anyString(), any(Flashcard.class))).thenReturn(AnswerEvaluationDto.accepted());
+        stubAnswerOutcome(card, true, 1, 2, false);
+        // Esta resposta já gravou a 20ª tentativa do dia; ainda há 5 vencidas fora do limite.
+        stubAnsweredToday(20);
+        stubPending(newSchedules(5, 2000L));
+
+        orchestrator.processIncomingMessage(message("b"));
+
+        String sent = lastSentMessage();
+        assertTrue(sent.startsWith("✅ *Correto!*"), sent);
+        assertTrue(sent.contains("🎯 *Meta de hoje concluída!*"), sent);
+        assertTrue(sent.contains("Ainda há *5* na fila"), sent);
+        assertFalse(sent.contains("📚 *Revisão MMEEBB*"), sent);
+        assertEquals(ChatState.MAIN_MENU, session.getCurrentState());
+        assertNull(session.getCurrentFlashcardId());
+    }
+
+    @Test
+    @DisplayName("Questões respondidas hoje devem descontar do limite no contador da próxima questão")
+    void answeredTodayShouldShrinkTheCounter() {
+        Flashcard card = multipleChoice(300L);
+        ChatSessionState session = reviewingShownOrder(card);
+        when(answerEvaluationService.evaluate(anyString(), any(Flashcard.class))).thenReturn(AnswerEvaluationDto.accepted());
+        stubAnswerOutcome(card, true, 1, 2, false);
+        stubAnsweredToday(12);
+        stubPending(newSchedules(30, 3000L));
+
+        orchestrator.processIncomingMessage(message("b"));
+
+        assertTrue(lastSentMessage().contains("📚 *Revisão MMEEBB* · faltam *8* hoje (8 novas)"));
+        assertEquals(ChatState.REVIEW_MODE, session.getCurrentState());
+    }
+
+    @Test
+    @DisplayName("Dúvida durante a revisão não deve gerar tentativa nem descontar do limite do dia")
+    void doubtShouldNotConsumeDailyLimit() {
+        Flashcard card = multipleChoice(300L);
+        ChatSessionState session = reviewingShownOrder(card);
+        when(flashcardRepository.findSubjectIdById(card.getId())).thenReturn(Optional.of(subject.getId()));
+        when(answerEvaluationService.evaluate(anyString(), any(Flashcard.class))).thenReturn(AnswerEvaluationDto.doubt());
+        when(aiTutorService.answer(any(TutorContextDto.class), anyString())).thenReturn("Pense na instabilidade.");
+        stubAnsweredToday(19);
+        stubPending(scheduleOf(card, 30L, 1), scheduleOf(multipleChoice(301L), 31L, null));
+
+        orchestrator.processIncomingMessage(message("é a C?"));
+
+        verify(adaptiveReviewService, never()).processAnswer(any(), any(), anyBoolean(), any());
+        // 19 respondidas de 20: a questão em dúvida continua sendo a única do dia.
+        assertTrue(lastSentMessage().contains("faltam *1* hoje (1 nova)"), lastSentMessage());
+        assertEquals(ChatState.REVIEW_MODE, session.getCurrentState());
+    }
+
+    @Test
+    @DisplayName("Limite personalizado do estudante deve valer no lugar do padrão")
+    void customLimitShouldOverrideDefault() {
+        student.setDailyQuestionLimit(5);
+        ChatSessionState session = registeredSession(ChatState.MAIN_MENU);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+        when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
+        stubPending(newSchedules(40, 4000L));
+
+        orchestrator.processIncomingMessage(message("1"));
+
+        assertTrue(lastSentMessage().startsWith("📚 *Revisão MMEEBB* · faltam *5* hoje (5 novas)\n"));
+    }
+
+    @Test
+    @DisplayName("Mesmo com revisões sobrando, o dia deve reservar vagas para questões novas")
+    void headerShouldShowReservedNewQuestions() {
+        ChatSessionState session = registeredSession(ChatState.MAIN_MENU);
+        when(chatSessionStore.find(PHONE)).thenReturn(Optional.of(session));
+        when(studentRepository.findById(student.getId())).thenReturn(Optional.of(student));
+        RepetitionSchedule[] reviews = new RepetitionSchedule[25];
+        for (int i = 0; i < reviews.length; i++) {
+            reviews[i] = reviewedScheduleOf(multipleChoice(5000L + i), 5000L + i);
+        }
+        RepetitionSchedule[] news = newSchedules(10, 6000L);
+        RepetitionSchedule[] all = new RepetitionSchedule[35];
+        System.arraycopy(reviews, 0, all, 0, 25);
+        System.arraycopy(news, 0, all, 25, 10);
+        stubPending(all);
+
+        orchestrator.processIncomingMessage(message("1"));
+
+        assertTrue(lastSentMessage().startsWith("📚 *Revisão MMEEBB* · faltam *20* hoje (15 revisões + 5 novas)\n"),
+                lastSentMessage());
     }
 }

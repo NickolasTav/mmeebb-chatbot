@@ -98,6 +98,14 @@ uazapi:
   typing-delay-ms: ${UAZAPI_TYPING_DELAY_MS:2000}
   inbound:
     concurrency: ${UAZAPI_INBOUND_CONCURRENCY:3-6}
+  anti-ban:
+    # global (padrao, estrategia original): um consumidor de saida dorme jitter + composing de cada
+    # mensagem, entao alunos diferentes esperam uns pelos outros.
+    # per-recipient: cada aluno mantem o mesmo jitter + composing, sem somar esperas entre alunos;
+    # o unico acoplamento e o teto global abaixo entre dois textos quaisquer.
+    mode: ${UAZAPI_ANTI_BAN_MODE:global}
+    # Intervalo minimo entre dois envios de texto quaisquer no modo per-recipient (1000 ms = ate ~60/min).
+    global-min-interval-ms: ${UAZAPI_ANTI_BAN_GLOBAL_MIN_INTERVAL_MS:1000}
 
 ngrok:
   client-api-url: ${NGROK_CLIENT_API_URL:http://127.0.0.1:4040}
@@ -105,7 +113,6 @@ ngrok:
 gemini:
   api-key: ${GEMINI_API_KEY:}
   model-name: ${GEMINI_MODEL_NAME:gemini-3.5-flash-lite}
-  embedding-model-name: ${GEMINI_EMBEDDING_MODEL_NAME:gemini-embedding-001}
   temperature: ${GEMINI_TEMPERATURE:0.2}
 
 admin:
@@ -114,6 +121,11 @@ admin:
 mmeebb:
   session:
     ttl-minutes: ${MMEEBB_SESSION_TTL_MINUTES:60}
+  tutor:
+    # Trocas (pergunta + resposta) que o tutor de IA lembra por aluno.
+    history-max-turns: ${MMEEBB_TUTOR_HISTORY_MAX_TURNS:6}
+    # Minutos sem conversa ate o tutor esquecer o assunto.
+    history-ttl-minutes: ${MMEEBB_TUTOR_HISTORY_TTL_MINUTES:30}
   scheduler:
     cron: ${MMEEBB_SCHEDULER_CRON:0 */5 * * * *}
   adaptive:
@@ -131,6 +143,14 @@ mmeebb:
     reinforcement-max-cards: ${MMEEBB_ADAPTIVE_REINFORCEMENT_MAX_CARDS:2}
     # Tentativas minimas antes de exibir percentuais no relatorio de desempenho.
     report-min-attempts: ${MMEEBB_ADAPTIVE_REPORT_MIN_ATTEMPTS:5}
+  daily-limit:
+    # Questoes respondidas por dia quando o aluno nao escolheu um limite proprio.
+    default: ${MMEEBB_DAILY_LIMIT_DEFAULT:20}
+    # Faixa aceita no menu de Configuracoes.
+    min: ${MMEEBB_DAILY_LIMIT_MIN:5}
+    max: ${MMEEBB_DAILY_LIMIT_MAX:100}
+    # Parcela do limite reservada para questoes novas (0.25 = 5 de 20); 0 = revisoes ocupam tudo.
+    new-share: ${MMEEBB_DAILY_LIMIT_NEW_SHARE:0.25}
 
 
 

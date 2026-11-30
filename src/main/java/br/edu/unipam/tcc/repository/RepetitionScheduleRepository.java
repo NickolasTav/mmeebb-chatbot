@@ -4,9 +4,11 @@ import br.edu.unipam.tcc.entity.RepetitionSchedule;
 import br.edu.unipam.tcc.entity.enums.ScheduleStatus;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.util.Collection;
@@ -16,6 +18,13 @@ import java.util.UUID;
 
 @Repository
 public interface RepetitionScheduleRepository extends JpaRepository<RepetitionSchedule, Long> {
+
+    /**
+     * Questão desativada no banco (por exemplo, as abertas que a V10 tirou de circulação) não entra
+     * na fila, nas contagens nem nos lembretes. Um filtro único em todas as consultas mantém o
+     * cabeçalho "faltam N hoje", o lembrete e a questão apresentada sempre de acordo.
+     */
+    String ACTIVE_FLASHCARD_FILTER = "AND s.flashcard.active = true ";
 
     /**
      * Restringe revisões e lembretes aos cards de cursos em que o estudante está matriculado.
@@ -38,6 +47,17 @@ public interface RepetitionScheduleRepository extends JpaRepository<RepetitionSc
 
     List<RepetitionSchedule> findByStudentId(UUID studentId);
 
+    /**
+     * Guarda a posição em que a alternativa correta foi exibida, no momento em que a questão é
+     * apresentada (vale mesmo se o aluno sair sem responder). É memória de exibição, não estado do
+     * MMEEBB: o UPDATE direto não incrementa a versão, então não compete com a gravação do ciclo
+     * feita depois pela resposta do aluno.
+     */
+    @Modifying
+    @Transactional
+    @Query("UPDATE RepetitionSchedule s SET s.lastCorrectPosition = :position WHERE s.id = :id")
+    int updateLastCorrectPosition(@Param("id") Long id, @Param("position") Short position);
+
     long countByStudentIdAndNextReviewDateLessThanEqualAndStatus(
             UUID studentId,
             LocalDate nextReviewDate,
@@ -54,7 +74,7 @@ public interface RepetitionScheduleRepository extends JpaRepository<RepetitionSc
            "WHERE s.student.id = :studentId " +
            "AND s.nextReviewDate <= :currentDate " +
            "AND s.status IN :statuses " +
-           "AND s.flashcard.active = true " +
+           ACTIVE_FLASHCARD_FILTER +
            ACTIVE_ENROLLMENT_FILTER)
     long countPendingReviewsByStudent(
             @Param("studentId") UUID studentId,
@@ -65,7 +85,7 @@ public interface RepetitionScheduleRepository extends JpaRepository<RepetitionSc
     @Query("SELECT COUNT(s) FROM RepetitionSchedule s " +
            "WHERE s.student.id = :studentId " +
            "AND s.nextReviewDate <= :currentDate " +
-           "AND s.flashcard.active = true " +
+           ACTIVE_FLASHCARD_FILTER +
            "AND s.status != 'COMPLETED' " +
            ACTIVE_ENROLLMENT_FILTER)
     long countByStudentIdAndNextReviewDateLessThanEqualAndIsActiveTrue(
@@ -79,9 +99,42 @@ public interface RepetitionScheduleRepository extends JpaRepository<RepetitionSc
            "WHERE s.student.id = :studentId " +
            "AND s.nextReviewDate <= :currentDate " +
            "AND s.status = :status " +
+           ACTIVE_FLASHCARD_FILTER +
            ACTIVE_ENROLLMENT_FILTER +
            "ORDER BY s.nextReviewDate ASC")
     List<RepetitionSchedule> findPendingReviewsByStudent(
+            @Param("studentId") UUID studentId,
+            @Param("currentDate") LocalDate currentDate,
+            @Param("status") ScheduleStatus status
+    );
+
+    /**
+     * Revisões vencidas: questões que o estudante já respondeu ao menos uma vez. Mesmo recorte da
+     * {@link #findPendingReviewsByStudent}, para o lembrete anunciar exatamente a fila que o aluno
+     * vai receber, sem carregar centenas de agendamentos só para contá-los.
+     */
+    @Query("SELECT COUNT(s) FROM RepetitionSchedule s " +
+           "WHERE s.student.id = :studentId " +
+           "AND s.nextReviewDate <= :currentDate " +
+           "AND s.status = :status " +
+           "AND s.lastReviewedAt IS NOT NULL " +
+           ACTIVE_FLASHCARD_FILTER +
+           ACTIVE_ENROLLMENT_FILTER)
+    long countDueReviewsByStudent(
+            @Param("studentId") UUID studentId,
+            @Param("currentDate") LocalDate currentDate,
+            @Param("status") ScheduleStatus status
+    );
+
+    /** Questões vencidas que o estudante nunca respondeu (as "novas" da fila do dia). */
+    @Query("SELECT COUNT(s) FROM RepetitionSchedule s " +
+           "WHERE s.student.id = :studentId " +
+           "AND s.nextReviewDate <= :currentDate " +
+           "AND s.status = :status " +
+           "AND s.lastReviewedAt IS NULL " +
+           ACTIVE_FLASHCARD_FILTER +
+           ACTIVE_ENROLLMENT_FILTER)
+    long countDueNewQuestionsByStudent(
             @Param("studentId") UUID studentId,
             @Param("currentDate") LocalDate currentDate,
             @Param("status") ScheduleStatus status
@@ -94,6 +147,7 @@ public interface RepetitionScheduleRepository extends JpaRepository<RepetitionSc
            "AND sub.id = :subjectId " +
            "AND s.nextReviewDate <= :currentDate " +
            "AND s.status = :status " +
+           ACTIVE_FLASHCARD_FILTER +
            ACTIVE_ENROLLMENT_FILTER +
            "ORDER BY s.nextReviewDate ASC")
     List<RepetitionSchedule> findPendingReviewsByStudentAndSubject(
@@ -112,7 +166,7 @@ public interface RepetitionScheduleRepository extends JpaRepository<RepetitionSc
            "AND s.flashcard.subject.id = :subjectId " +
            "AND s.flashcard.topic = :topic " +
            "AND s.nextReviewDate <= :currentDate " +
-           "AND s.flashcard.active = true " +
+           ACTIVE_FLASHCARD_FILTER +
            "AND s.status <> 'COMPLETED' " +
            ACTIVE_ENROLLMENT_FILTER)
     long countDueSchedulesByTopic(
@@ -133,7 +187,7 @@ public interface RepetitionScheduleRepository extends JpaRepository<RepetitionSc
            "AND sub.id = :subjectId " +
            "AND f.topic = :topic " +
            "AND s.nextReviewDate > :currentDate " +
-           "AND f.active = true " +
+           ACTIVE_FLASHCARD_FILTER +
            "AND s.status <> 'COMPLETED' " +
            ACTIVE_ENROLLMENT_FILTER +
            "ORDER BY s.nextReviewDate ASC")
